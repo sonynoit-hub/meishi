@@ -139,8 +139,7 @@ CREATE TABLE IF NOT EXISTS contact_logs (
     from_address TEXT NOT NULL,
     subject TEXT NOT NULL,
     note TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    UNIQUE (lead_id, contacted_on, channel, to_address)
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS suppressions (
     id TEXT PRIMARY KEY,
@@ -180,11 +179,30 @@ ADDITIVE_COLUMNS = {
         "submitted_lead_type": "TEXT",
         "resubmissions": "TEXT NOT NULL DEFAULT '[]'",
         "redirect_canonical_url": "TEXT",
+        "deleted_alias": "TEXT",
         "original_source_url": "TEXT",
         "original_canonical_url": "TEXT",
         "original_fetch_url": "TEXT",
     },
 }
+
+
+for table in ("companies", "leads", "runs", "contact_logs"):
+    ADDITIVE_COLUMNS[table].update(deleted_at="TEXT", deletion_group="TEXT")
+ADDITIVE_COLUMNS["leads"]["deleted_aliases"] = "TEXT"
+NOTE_FIELDS = {"cards": "notes", "contact_logs": "note", "suppressions": "note"}
+NOTE_COLUMNS = {"deleted_note": "TEXT", "note_deleted_at": "TEXT"}
+for table in ("contact_logs", "suppressions"):
+    ADDITIVE_COLUMNS.setdefault(table, {}).update(NOTE_COLUMNS)
+
+
+def _public(row):
+    result = dict(row)
+    result.pop("deleted_note", None)
+    result.pop("deleted_aliases", None)
+    result.pop("deleted_alias", None)
+    result.pop("deletion_group", None)
+    return result
 
 
 def _normalize_escapes(value):
@@ -287,7 +305,7 @@ def _active_suppressions(db):
 
 
 def _add_suppression(db, kind, value, reason, note, source):
-    return dict(db.execute("""
+    return _public(db.execute("""
         INSERT INTO suppressions (id, kind, value, reason, note, created_at, source)
         VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (kind, value) DO UPDATE SET reason = excluded.reason,
@@ -631,7 +649,7 @@ def _update_lead_fields(db, lead_id, fields):
 
 def _last_contact(db, lead_id):
     return db.execute("""
-        SELECT * FROM contact_logs WHERE lead_id = ?
+        SELECT * FROM contact_logs WHERE deleted_at IS NULL AND lead_id = ?
         ORDER BY contacted_on DESC, created_at DESC, id DESC LIMIT 1
     """, (lead_id,)).fetchone()
 
@@ -639,17 +657,151 @@ def _last_contact(db, lead_id):
 def _last_recipient(db, lead_id):
     row = db.execute("""
         SELECT to_address FROM contact_logs
-        WHERE lead_id = ? AND instr(to_address, '@') > 0
+        WHERE deleted_at IS NULL AND lead_id = ? AND instr(to_address, '@') > 0
         ORDER BY contacted_on DESC, created_at DESC, id DESC LIMIT 1
     """, (lead_id,)).fetchone()
     return row["to_address"] if row else None
 
 
 def _contact_result(row, status_column):
-    result = dict(row)
+    result = _public(row)
     result["status"] = result.pop(status_column)
     result.pop("contact_status", None)
     return result
+
+
+class RecordConflict(ValueError):
+    pass
+
+
+PARENTS = {"leads": ("companies", "company_id"), "runs": ("leads", "lead_id"),
+           "contact_logs": ("leads", "lead_id")}
+
+
+def _marker(table):
+    if table == "suppressions":
+        return "removed_at"
+    if table in ("companies", "leads", "runs", "contact_logs", "cards"):
+        return "deleted_at"
+    raise ValueError(table)
+
+
+def _record(db, table, key):
+    _marker(table)  # Validate the table before using it in SQL.
+    row = db.execute(f"SELECT * FROM {table} WHERE id=?", (key,)).fetchone()
+    if row is None:
+        raise KeyError(key)
+    return row
+
+
+def _change_note(db, key, restore, hard):
+    owner, _, item = key.partition(":")
+    field = NOTE_FIELDS[owner]
+    row = _record(db, owner, item)
+    if row[_marker(owner)]:
+        raise RecordConflict("先にメモのある項目を復元してください。")
+    if restore or hard:
+        if not row["note_deleted_at"]:
+            raise KeyError(key)
+        if restore and row[field]:
+            raise RecordConflict("新しいメモがあるため復元できません。")
+        assignment = f"{field}=deleted_note," if restore else ""
+        db.execute(f"UPDATE {owner} SET {assignment} deleted_note=NULL, note_deleted_at=NULL WHERE id=?", (item,))
+    elif row["note_deleted_at"]:
+        raise RecordConflict("先にごみ箱のメモを復元または完全に削除してください。")
+    elif row[field]:
+        db.execute(f"UPDATE {owner} SET deleted_note={field}, {field}='', note_deleted_at=? WHERE id=?",
+                   (_now(), item))
+    else:
+        raise KeyError(key)
+
+
+def _refresh_history(db, lead_id):
+    _update_latest_run(db, lead_id, _now())
+    last = _last_contact(db, lead_id)
+    db.execute("UPDATE leads SET last_contacted_at=? WHERE id=?",
+               (last["contacted_on"] if last else None, lead_id))
+
+
+def _children(db, table, key):
+    for child, (parent, column) in PARENTS.items():
+        if parent == table:
+            for row in db.execute(f"SELECT * FROM {child} WHERE {column}=?", (key,)).fetchall():
+                yield child, row
+
+
+def _delete(db, table, row, hard, group, now):
+    key = row["id"]
+    marker = _marker(table)
+    if row[marker] and not hard:
+        return
+    for child, item in _children(db, table, key):
+        _delete(db, child, item, hard, group, now)
+    if table == "leads":
+        aliases = db.execute("DELETE FROM lead_aliases WHERE lead_id=? RETURNING canonical_url", (key,)).fetchall()
+        if not hard:
+            db.execute("UPDATE leads SET deleted_aliases=?, latest_run_id=NULL, last_contacted_at=NULL WHERE id=?",
+                       (json.dumps([item[0] for item in aliases]), key))
+    if table == "runs" and row["redirect_canonical_url"] and not row[marker]:
+        redirect = row["redirect_canonical_url"]
+        removed = db.execute("""
+            DELETE FROM lead_aliases WHERE lead_id=? AND canonical_url=? AND NOT EXISTS (
+                SELECT 1 FROM runs WHERE lead_id=? AND redirect_canonical_url=?
+                AND id<>? AND deleted_at IS NULL
+            )
+        """, (row["lead_id"], redirect, row["lead_id"], redirect, key))
+        if removed.rowcount and not hard:
+            db.execute("UPDATE runs SET deleted_alias=? WHERE id=?", (redirect, key))
+    if hard:
+        db.execute(f"DELETE FROM {table} WHERE id=?", (key,))
+        return
+    if table == "cards" and row["status"] == "processing":
+        db.execute("UPDATE cards SET status='failed', codex_requested=0 WHERE id=?", (key,))
+    if table == "runs" and row["processing_status"] == "processing":
+        db.execute("UPDATE runs SET processing_status='fetch_error', error='取得が中断されました。' WHERE id=?", (key,))
+    if table in ("cards", "suppressions"):
+        db.execute(f"UPDATE {table} SET {marker}=? WHERE id=?", (now, key))
+    else:
+        db.execute(f"UPDATE {table} SET deleted_at=?, deletion_group=? WHERE id=?", (now, group, key))
+
+
+def _restore(db, table, row):
+    marker = _marker(table)
+    if not row[marker]:
+        return
+    key = row["id"]
+    if table in PARENTS:
+        parent, column = PARENTS[table]
+        if row[column] and _record(db, parent, row[column])["deleted_at"]:
+            raise RecordConflict("先に親の項目を復元してください。")
+    if table in ("cards", "suppressions"):
+        db.execute(f"UPDATE {table} SET {marker}=NULL WHERE id=?", (key,))
+        return
+    if table == "companies" and db.execute("""
+        SELECT 1 FROM companies WHERE deleted_at IS NULL AND normalized_name=?
+    """, (row["normalized_name"],)).fetchone():
+        raise RecordConflict("同じ名前の会社がすでに存在します。")
+    if table == "runs" and row["deleted_alias"]:
+        alias = row["deleted_alias"]
+        match = _lead_for_url(db, alias)
+        if match and match["id"] != row["lead_id"]:
+            raise RecordConflict("転送先URLが別のリードに登録されています。")
+        if not match:
+            db.execute("INSERT INTO lead_aliases(canonical_url, lead_id) VALUES (?,?)", (alias, row["lead_id"]))
+        db.execute("UPDATE runs SET deleted_alias=NULL WHERE id=?", (key,))
+    if table == "leads":
+        aliases = json.loads(row["deleted_aliases"] or "[]")
+        if any(_lead_for_url(db, url) for url in [row["canonical_url"], *aliases]):
+            raise RecordConflict("同じURLのリードがすでに存在します。")
+        db.executemany("INSERT INTO lead_aliases(canonical_url, lead_id) VALUES (?,?)",
+                       [(url, key) for url in aliases])
+        db.execute("UPDATE leads SET deleted_aliases=NULL WHERE id=?", (key,))
+    db.execute(f"UPDATE {table} SET deleted_at=NULL, deletion_group=NULL WHERE id=?", (key,))
+    for child, item in _children(db, table, key):
+        if row["deletion_group"] and item["deletion_group"] == row["deletion_group"]:
+            _restore(db, child, item)
+    if table == "leads":
+        _refresh_history(db, key)
 
 
 class LeadStore:
@@ -687,6 +839,54 @@ class LeadStore:
             _ensure_columns(db)
             return _backfill_keys(db)
 
+    def list_records(self, table, include_deleted=False):
+        with closing(self._connect()) as db:
+            if table == "notes":
+                notes = []
+                for owner, field in NOTE_FIELDS.items():
+                    if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (owner,)).fetchone():
+                        continue
+                    marker = _marker(owner)
+                    for row in db.execute(f"SELECT * FROM {owner} WHERE {marker} IS NULL"):
+                        key = f"{owner}:{row['id']}"
+                        if row[field]:
+                            notes.append(dict(id=key, note=row[field], deleted_at=None))
+                        if include_deleted and row["note_deleted_at"]:
+                            notes.append(dict(id=key, note=row["deleted_note"], deleted_at=row["note_deleted_at"]))
+                return notes
+            if table not in ("companies", "runs", "contact_logs"):
+                raise ValueError(table)
+            rows = db.execute(f"SELECT * FROM {table} WHERE deleted_at IS NULL OR ? ORDER BY rowid DESC",
+                              (include_deleted,))
+            if table == "contact_logs":
+                column = _lead_status_column(db, table)
+                return [_contact_result(row, column) for row in rows]
+            return [_public(row) for row in rows]
+
+    def change_record(self, table, key, *, restore=False, hard=False, confirm=False):
+        bulk = isinstance(key, list)
+        if (hard or bulk) and (not confirm or restore or not key):
+            raise ValueError("完全削除・一括削除には対象の指定と confirm=true が必要です")
+        keys = list(dict.fromkeys(key)) if bulk else [key]
+        with self._transaction() as db:
+            try:
+                for item in keys:
+                    if table == "notes":
+                        _change_note(db, item, restore, hard)
+                        continue
+                    row = _record(db, table, item)
+                    if restore:
+                        _restore(db, table, row)
+                    else:
+                        _delete(db, table, row, hard, str(uuid4()), _now())
+                    if table in ("runs", "contact_logs"):
+                        _refresh_history(db, row["lead_id"])
+                if table == "suppressions" and not hard and not bulk:
+                    return _public(_record(db, table, key))
+            except sqlite3.IntegrityError as error:
+                raise RecordConflict("同じ項目がすでに存在します。") from error
+            return {"ids": keys} if bulk else {"id": key}
+
     def update_status(self, record_id=None, company=None, source_url=None, *,
                       status, date, channel, to_address="", from_address="", subject="", note="", **fields):
         if status not in LEAD_STATUSES:
@@ -710,7 +910,8 @@ class LeadStore:
             lead = None
             if record_id:
                 lead = db.execute("""
-                    SELECT leads.* FROM leads WHERE id = ? OR id = (SELECT lead_id FROM runs WHERE id = ?)
+                    SELECT leads.* FROM leads WHERE deleted_at IS NULL
+                    AND (id = ? OR id = (SELECT lead_id FROM runs WHERE id = ? AND deleted_at IS NULL))
                     ORDER BY id = ? DESC LIMIT 1
                 """, (record_id, record_id, record_id)).fetchone()
                 if lead is None:
@@ -735,7 +936,7 @@ class LeadStore:
                 lead_id, company = lead["id"], lead["company_name"]
 
             if created:
-                lead = db.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+                lead = db.execute("SELECT * FROM leads WHERE id = ? AND deleted_at IS NULL", (lead_id,)).fetchone()
             _guard_outreach(db, lead, fields, to_address, status)
             if status in STOP_FOLLOWUP:
                 fields["next_followup_at"] = None
@@ -754,11 +955,11 @@ class LeadStore:
                 INSERT INTO contact_logs (id, lead_id, contacted_on, channel, to_address,
                     {log_status_column}, from_address, subject, note, created_at, sequence_step, batch_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (lead_id, contacted_on, channel, to_address) DO NOTHING
+                ON CONFLICT (lead_id, contacted_on, channel, to_address) WHERE deleted_at IS NULL DO NOTHING
             """, (log_id, *key, status, from_address, subject, note, now,
                   fields.get("sequence_step", lead["sequence_step"]), fields.get("batch_id", lead["batch_id"])))
             entry = db.execute("""
-                SELECT * FROM contact_logs WHERE lead_id = ? AND contacted_on = ?
+                SELECT * FROM contact_logs WHERE deleted_at IS NULL AND lead_id = ? AND contacted_on = ?
                     AND channel = ? AND to_address = ?
             """, key).fetchone()
             status_column = _lead_status_column(db)
@@ -773,7 +974,7 @@ class LeadStore:
     def update_lead(self, lead_id, **fields):
         fields = _crm_updates(fields)
         with self._transaction() as db:
-            lead = db.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
+            lead = db.execute("SELECT * FROM leads WHERE id = ? AND deleted_at IS NULL", (lead_id,)).fetchone()
             if lead is None:
                 raise KeyError(lead_id)
             _guard_outreach(db, lead, fields)
@@ -798,20 +999,13 @@ class LeadStore:
 
     def list_suppressions(self, include_removed=False):
         with closing(self._connect()) as db:
-            return [dict(row) for row in db.execute("""
+            return [_public(row) for row in db.execute("""
                 SELECT * FROM suppressions WHERE removed_at IS NULL OR ?
                 ORDER BY created_at DESC, id
             """, (include_removed,))]
 
     def remove_suppression(self, suppression_id):
-        with self._transaction() as db:
-            row = db.execute("""
-                UPDATE suppressions SET removed_at = COALESCE(removed_at, ?) WHERE id = ?
-                RETURNING *
-            """, (_now(), suppression_id)).fetchone()
-            if row is None:
-                raise KeyError(suppression_id)
-            return dict(row)
+        return self.change_record("suppressions", suppression_id)
 
     def is_suppressed(self, address):
         keys = _suppression_keys(_email(address))
@@ -833,7 +1027,7 @@ class LeadStore:
         return result
 
     def list_leads(self, *, status=None, segment=None, batch_id=None, due_on_or_before=None,
-                   include_suppressed=False, limit=None, offset=0):
+                   include_suppressed=False, include_deleted=False, limit=None, offset=0):
         if status is not None and status not in LEAD_STATUSES:
             raise ValueError("status を確認してください")
         if offset < 0 or (limit is not None and limit < 0):
@@ -845,6 +1039,8 @@ class LeadStore:
             filters = ((_lead_status_column(db), "=", status), ("segment", "=", segment),
                        ("batch_id", "=", batch_id), ("next_followup_at", "<=", due_on_or_before))
             conditions = [f"{column} {operator} ?" for column, operator, value in filters if value is not None]
+            if not include_deleted:
+                conditions.append("deleted_at IS NULL")
             where = " AND ".join(conditions) or "1"
             ids = db.execute(f"SELECT id FROM leads WHERE {where} ORDER BY created_at, id",
                              [value for _, _, value in filters if value is not None])
@@ -866,7 +1062,7 @@ class LeadStore:
     def contact_log(self, lead_id=None, company=None):
         with closing(self._connect()) as db:
             if lead_id:
-                matches = db.execute("SELECT id FROM leads WHERE id = ?", (lead_id,)).fetchall()
+                matches = db.execute("SELECT id FROM leads WHERE id = ? AND deleted_at IS NULL", (lead_id,)).fetchall()
             elif company is not None and (normalized := normalize_company_name(company)):
                 matches = _company_leads(db, normalized)
             else:
@@ -875,7 +1071,7 @@ class LeadStore:
                 raise KeyError(lead_id or company)
             status_column = _lead_status_column(db, "contact_logs")
             return [_contact_result(row, status_column) for row in db.execute(f"""
-                SELECT * FROM contact_logs WHERE lead_id IN ({",".join("?" for _ in matches)})
+                SELECT * FROM contact_logs WHERE deleted_at IS NULL AND lead_id IN ({",".join("?" for _ in matches)})
                 ORDER BY contacted_on, created_at, id
             """, [row["id"] for row in matches])]
 
@@ -886,7 +1082,7 @@ class LeadStore:
             db.execute("""
                 UPDATE runs SET processing_status = 'fetch_error',
                     error = '取得が中断されました。もう一度試せます。'
-                WHERE processing_status = 'processing'
+                WHERE deleted_at IS NULL AND processing_status = 'processing'
             """)
 
     def submit(self, company, source_url, signal, lead_type):
@@ -927,13 +1123,13 @@ class LeadStore:
 
     def retry(self, run_id):
         with self._transaction() as db:
-            run = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            run = db.execute("SELECT * FROM runs WHERE id = ? AND deleted_at IS NULL", (run_id,)).fetchone()
             if run is None:
                 raise KeyError(run_id)
             latest = _latest_run(db, run["lead_id"])
             if latest["id"] != run["id"] or run["processing_status"] != "fetch_error":
                 raise ValueError("この処理は再試行できません。")
-            lead = db.execute("SELECT * FROM leads WHERE id = ?", (run["lead_id"],)).fetchone()
+            lead = db.execute("SELECT * FROM leads WHERE id = ? AND deleted_at IS NULL", (run["lead_id"],)).fetchone()
             new_id = str(uuid4())
             now = _now()
             _insert_run(
@@ -960,7 +1156,7 @@ class LeadStore:
         connection = self._connect()
         try:
             row = connection.execute(
-                "SELECT id, processing_status FROM runs WHERE id = ?", (run_id,),
+                "SELECT id, processing_status FROM runs WHERE id = ? AND deleted_at IS NULL", (run_id,),
             ).fetchone()
         finally:
             connection.close()
@@ -1082,7 +1278,7 @@ class LeadStore:
         with self._transaction() as db:
             run = db.execute("""
                 UPDATE runs SET processing_status = ?, error = ?
-                WHERE id = ? AND processing_status = 'processing'
+                WHERE id = ? AND deleted_at IS NULL AND processing_status = 'processing'
                 RETURNING lead_id, canonical_url
             """, (status, error, run_id)).fetchone()
             if run is None or not redirect or redirect == run["canonical_url"]:
@@ -1090,27 +1286,27 @@ class LeadStore:
             db.execute("UPDATE runs SET redirect_canonical_url = ? WHERE id = ?", (redirect, run_id))
             db.execute("""
                 INSERT INTO lead_aliases (canonical_url, lead_id)
-                SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM leads WHERE canonical_url = ?)
+                SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM leads WHERE deleted_at IS NULL AND canonical_url = ?)
                 ON CONFLICT(canonical_url) DO NOTHING
             """, (redirect, run["lead_id"], redirect))
 
 
 def _lead_for_url(db, canonical):
     lead = db.execute("""
-        SELECT * FROM leads WHERE canonical_url = ? ORDER BY created_at, id LIMIT 1
+        SELECT * FROM leads WHERE deleted_at IS NULL AND canonical_url = ? ORDER BY created_at, id LIMIT 1
     """, (canonical,)).fetchone()
     if lead is not None:
         return lead
     return db.execute("""
         SELECT leads.* FROM lead_aliases JOIN leads ON leads.id = lead_aliases.lead_id
-        WHERE lead_aliases.canonical_url = ?
+        WHERE leads.deleted_at IS NULL AND lead_aliases.canonical_url = ?
     """, (canonical,)).fetchone()
 
 
 def _merge_contact_logs(db, keep_id, drop_id):
     db.execute("""
-        DELETE FROM contact_logs AS dropped WHERE dropped.lead_id = ? AND EXISTS (
-            SELECT 1 FROM contact_logs AS kept WHERE kept.lead_id = ?
+        DELETE FROM contact_logs AS dropped WHERE dropped.deleted_at IS NULL AND dropped.lead_id = ? AND EXISTS (
+            SELECT 1 FROM contact_logs AS kept WHERE kept.deleted_at IS NULL AND kept.lead_id = ?
                 AND kept.contacted_on = dropped.contacted_on AND kept.channel = dropped.channel
                 AND kept.to_address = dropped.to_address
         )
@@ -1119,7 +1315,7 @@ def _merge_contact_logs(db, keep_id, drop_id):
     status_column = _lead_status_column(db)
     db.execute(f"""
         UPDATE leads SET last_contacted_at = (
-            SELECT MAX(contacted_on) FROM contact_logs WHERE lead_id = :keep
+            SELECT MAX(contacted_on) FROM contact_logs WHERE deleted_at IS NULL AND lead_id = :keep
         ), ({status_column}, updated_at) = (
             SELECT {status_column}, updated_at FROM leads
             WHERE id = :keep OR (id = :drop AND last_contacted_at IS NOT NULL)
@@ -1139,8 +1335,8 @@ def _company_leads(db, normalized):
     db.create_function("normalize_company_name", 1, normalize_company_name)
     return db.execute("""
         SELECT leads.* FROM leads LEFT JOIN companies ON companies.id = leads.company_id
-        WHERE companies.normalized_name = ? OR normalize_company_name(COALESCE(companies.name, '')) = ?
-            OR normalize_company_name(leads.company_name) = ?
+        WHERE leads.deleted_at IS NULL AND companies.deleted_at IS NULL AND (companies.normalized_name = ? OR normalize_company_name(COALESCE(companies.name, '')) = ?
+            OR normalize_company_name(leads.company_name) = ?)
         ORDER BY leads.created_at, leads.id
     """, (normalized, normalized, normalized)).fetchall()
 
@@ -1155,7 +1351,7 @@ def _insert_run(db, run_id, lead_id, canonical, fetch_url, now, submitted, sourc
 
 def _upsert_company(db, display_name, normalized, now):
     row = db.execute(
-        "SELECT id FROM companies WHERE normalized_name = ? ORDER BY created_at, id LIMIT 1", (normalized,),
+        "SELECT id FROM companies WHERE deleted_at IS NULL AND normalized_name = ? ORDER BY created_at, id LIMIT 1", (normalized,),
     ).fetchone()
     if row is not None:
         db.execute("UPDATE companies SET updated_at = ? WHERE id = ?", (now, row["id"]))
@@ -1169,7 +1365,7 @@ def _upsert_company(db, display_name, normalized, now):
 
 
 def _latest_run(db, lead_id):
-    return db.execute(f"SELECT * FROM runs WHERE lead_id = ? ORDER BY {LATEST_RUN_SQL} LIMIT 1",
+    return db.execute(f"SELECT * FROM runs WHERE deleted_at IS NULL AND lead_id = ? ORDER BY {LATEST_RUN_SQL} LIMIT 1",
                       (lead_id,)).fetchone()
 
 
@@ -1188,6 +1384,32 @@ def _ensure_columns(db):
         for column, definition in definitions.items():
             if column not in existing:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    # Replace the old global keys with uniqueness among live records.
+    for table, key in (("companies", "normalized_name"), ("leads", "canonical_url")):
+        index = f"{table}_{key}_unique"
+        if any(row["name"] == index and not row["partial"]
+               for row in db.execute(f"PRAGMA index_list({table})")):
+            db.execute(f"DROP INDEX {index}")
+
+    # SQLite cannot drop an inline UNIQUE constraint. Retain legacy status
+    # constraints and added columns when copying the table inside this transaction.
+    ddl = db.execute("SELECT sql FROM sqlite_master WHERE name='contact_logs'").fetchone()[0]
+    updated = re.sub(r",\s*UNIQUE\s*\(lead_id,\s*contacted_on,\s*channel,\s*to_address\)",
+                     "", ddl, flags=re.I)
+    if updated != ddl:
+        objects = db.execute("""
+            SELECT sql FROM sqlite_master WHERE tbl_name='contact_logs'
+            AND type IN ('index', 'trigger') AND sql IS NOT NULL
+        """).fetchall()
+        db.execute("ALTER TABLE contact_logs RENAME TO old_contact_logs")
+        db.execute(updated)
+        db.execute("INSERT INTO contact_logs SELECT * FROM old_contact_logs")
+        db.execute("DROP TABLE old_contact_logs")
+        for obj in objects:
+            db.execute(obj["sql"])
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS active_contact
+                  ON contact_logs(lead_id, contacted_on, channel, to_address) WHERE deleted_at IS NULL""")
 
     for table in ("leads", "contact_logs"):
         current = _lead_status_column(db, table)
@@ -1232,15 +1454,15 @@ def _lead_keys(leads, runs):
 def _backfill_keys(db):
     warnings = []
     lead_keys = _lead_keys(
-        [dict(row) for row in db.execute("SELECT * FROM leads")],
-        (dict(row) for row in db.execute("SELECT * FROM runs ORDER BY id")),
+        [dict(row) for row in db.execute("SELECT * FROM leads WHERE deleted_at IS NULL")],
+        (dict(row) for row in db.execute("SELECT * FROM runs WHERE deleted_at IS NULL ORDER BY id")),
     )
     for table, column, key_for_row in (
         ("companies", "normalized_name", lambda row: normalize_company_name(row["name"]) or None),
         ("leads", "canonical_url", lambda row: lead_keys[row["id"]]),
     ):
         blocked = False
-        for row in db.execute(f"SELECT * FROM {table} ORDER BY id").fetchall():
+        for row in db.execute(f"SELECT * FROM {table} WHERE deleted_at IS NULL ORDER BY id").fetchall():
             key = key_for_row(dict(row))
             if key is None or key == row[column]:
                 continue
@@ -1249,15 +1471,15 @@ def _backfill_keys(db):
             except sqlite3.IntegrityError:
                 blocked = True
         try:
-            db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_{column}_unique ON {table}({column})")
+            db.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_{column}_unique ON {table}({column}) WHERE deleted_at IS NULL")
         except sqlite3.IntegrityError:
             blocked = True
         if blocked:
             warning = f"Duplicate {table}.{column} keys need cleanup before migration can finish"
             warnings.append(warning)
             logger.warning(warning)
-    db.execute("UPDATE runs SET fetch_url = source_url WHERE fetch_url IS NULL OR fetch_url = ''")
-    for row in db.execute("SELECT id, source_url, fetch_url, canonical_url FROM runs").fetchall():
+    db.execute("UPDATE runs SET fetch_url = source_url WHERE deleted_at IS NULL AND (fetch_url IS NULL OR fetch_url = '')")
+    for row in db.execute("SELECT id, source_url, fetch_url, canonical_url FROM runs WHERE deleted_at IS NULL").fetchall():
         key = _lead_key({"source_url": row["fetch_url"], "canonical_url": row["canonical_url"]})
         if key != row["canonical_url"]:
             db.execute("UPDATE runs SET canonical_url = ? WHERE id = ?", (key, row["id"]))
@@ -1265,8 +1487,8 @@ def _backfill_keys(db):
     db.execute("CREATE INDEX IF NOT EXISTS runs_canonical ON runs(canonical_url, submitted_at)")
     db.execute(f"""
         UPDATE leads SET latest_run_id = (
-            SELECT id FROM runs WHERE runs.lead_id = leads.id ORDER BY {LATEST_RUN_SQL} LIMIT 1
-        )
+            SELECT id FROM runs WHERE runs.deleted_at IS NULL AND runs.lead_id = leads.id ORDER BY {LATEST_RUN_SQL} LIMIT 1
+        ) WHERE deleted_at IS NULL
     """)
     return warnings
 
@@ -1278,9 +1500,15 @@ def _has_lead_tables(db):
 
 
 def _build_plan(db):
-    leads = [dict(row) for row in db.execute("SELECT * FROM leads ORDER BY created_at, id")]
-    companies = [dict(row) for row in db.execute("SELECT * FROM companies ORDER BY created_at, id")]
-    runs = [dict(row) for row in db.execute("SELECT * FROM runs")]
+    def active_rows(table, order=""):
+        # A read-only dry run may precede the first schema upgrade.
+        columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        where = "WHERE deleted_at IS NULL" if "deleted_at" in columns else ""
+        return [dict(row) for row in db.execute(f"SELECT * FROM {table} {where} {order}")]
+
+    leads = active_rows("leads", "ORDER BY created_at, id")
+    companies = active_rows("companies", "ORDER BY created_at, id")
+    runs = active_rows("runs")
     runs_by_lead = {}
     for run in runs:
         runs_by_lead.setdefault(run["lead_id"], []).append(run)
@@ -1424,7 +1652,7 @@ def report_submissions(rows):
     for index, row in enumerate(rows):
         source = (row.get("source_url") or "").strip()
         company = (row.get("company") or "").strip()
-        if not source or not company:
+        if row.get("deleted_at") or not source or not company:
             skipped += 1
             continue
         try:

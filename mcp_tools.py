@@ -2,7 +2,7 @@
 
 import base64
 import json
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from lead_store import LEAD_STATUSES
@@ -93,21 +93,25 @@ CHECK_SUPPRESSION_TOOL = {
 }
 
 
-def _request(path, args, base_url, password, transport, *, method="GET", csv=False):
+def _request(path, args, base_url, password, transport, *, method="GET", csv=False, body=None):
     url = base_url.rstrip("/") + path
     data = None
-    headers = {}
+    headers = {} if method == "GET" else {"X-Meishi": "1"}
     if method == "POST":
-        data = json.dumps(args, ensure_ascii=False).encode("utf-8")
-        headers = {"Content-Type": "application/json", "X-Meishi": "1"}
+        body = args
     elif args:
         url += "?" + urlencode({key: str(value).lower() if isinstance(value, bool) else value
                                 for key, value in args.items()})
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
     request = Request(url, data=data, headers=headers, method=method)
     if password is not None:
         credentials = base64.b64encode(f"meishi:{password}".encode()).decode("ascii")
         request.add_unredirected_header("Authorization", f"Basic {credentials}")
     with (transport or urlopen)(request, timeout=10) as response:
+        if getattr(response, "status", None) == 204:
+            return {"deleted": True}
         return response.read().decode("utf-8-sig") if csv else json.load(response)
 
 
@@ -129,3 +133,69 @@ def add_suppression(args, base_url, password=None, *, transport=None):
 
 def check_suppression(args, base_url, password=None, *, transport=None):
     return _request("/api/suppressions/check", args, base_url, password, transport)
+
+
+RESOURCES = ("cards", "companies", "leads", "runs", "contact-logs", "suppressions", "notes")
+
+
+def _record_tool(name, description, properties, required=()):
+    return {
+        "name": name, "description": description,
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "properties": {"resource": {"type": "string", "enum": list(RESOURCES)}, **properties},
+            "required": ["resource", *required],
+        },
+    }
+
+
+_ID = {"id": {"type": "string", "minLength": 1}}
+LIST_RECORDS_TOOL = _record_tool(
+    "list_records", "List active records. Set include_deleted to also see trash.",
+    {"include_deleted": {"type": "boolean"}, "include_suppressed": {"type": "boolean"}},
+)
+DELETE_RECORD_TOOL = _record_tool(
+    "delete_record", "Move one record and its children to trash. Permanent removal requires hard and confirm.",
+    {**_ID, "hard": {"type": "boolean"}, "confirm": {"type": "boolean"}}, ["id"],
+)
+DELETE_RECORDS_TOOL = _record_tool(
+    "delete_records", "Delete selected IDs together. Requires explicit confirmation. Defaults to trash.",
+    {"ids": {"type": "array", "minItems": 1, "items": _ID["id"]},
+     "hard": {"type": "boolean"}, "confirm": {"const": True, "type": "boolean"}}, ["ids", "confirm"],
+)
+RESTORE_RECORD_TOOL = _record_tool(
+    "restore_record", "Restore one record and children deleted with it.", _ID, ["id"],
+)
+
+
+def _path(args, item=False):
+    if args["resource"] not in RESOURCES:
+        raise ValueError("Unknown resource")
+    path = "/api/" + args["resource"]
+    if item:
+        key = args["id"]
+        if not key or key in (".", "..") or "/" in key:
+            raise ValueError("Invalid record ID")
+        path += "/" + quote(key, safe="")
+    return path
+
+
+def list_records(args, base_url, password=None, *, transport=None):
+    filters = {k: args[k] for k in ("include_deleted", "include_suppressed") if k in args}
+    return _request(_path(args), filters, base_url, password, transport)
+
+
+def delete_record(args, base_url, password=None, *, transport=None):
+    flags = {k: args[k] for k in ("hard", "confirm") if k in args}
+    return _request(_path(args, True), flags, base_url, password, transport, method="DELETE")
+
+
+def delete_records(args, base_url, password=None, *, transport=None):
+    if args.get("confirm") is not True:
+        raise ValueError("Bulk deletion requires confirmation")
+    flags = {"confirm": True, "hard": args.get("hard", False)}
+    return _request(_path(args), flags, base_url, password, transport, method="DELETE", body=args["ids"])
+
+
+def restore_record(args, base_url, password=None, *, transport=None):
+    return _request(_path(args, True) + "/restore", {}, base_url, password, transport, method="POST")

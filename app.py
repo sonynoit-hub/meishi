@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from codex_reader import ReadError, recognize
-from lead_store import LeadStore, SuppressedLeadError
+from lead_store import LeadStore, NOTE_COLUMNS, RecordConflict, SuppressedLeadError
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("MEISHI_DB", ROOT / "data" / "meishi.sqlite3"))
@@ -73,6 +73,9 @@ def initialize():
         """)
         db.execute("BEGIN IMMEDIATE")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(cards)")}
+        for column in ("deleted_at", *NOTE_COLUMNS):
+            if column not in columns:
+                db.execute(f"ALTER TABLE cards ADD COLUMN {column} TEXT")
         if "codex_requested" not in columns:
             db.execute("ALTER TABLE cards ADD COLUMN codex_requested INTEGER NOT NULL DEFAULT 0")
         if "read_error" not in columns:
@@ -91,7 +94,7 @@ def initialize():
         db.execute("""
             UPDATE cards SET status = 'failed', codex_requested = 0,
                 read_error = '読み取りが中断されました。もう一度読み取れます。'
-            WHERE status = 'processing'
+            WHERE deleted_at IS NULL AND status = 'processing'
         """)
     LeadStore(DB_PATH).ensure_schema()
     LeadStore(DB_PATH).recover_interrupted()
@@ -103,7 +106,7 @@ def process_queue(stop, wake):
         with database() as db:
             job = db.execute("""
                 UPDATE cards SET status = 'processing' WHERE id = (
-                    SELECT id FROM cards WHERE status = 'queued' AND codex_requested = 1
+                    SELECT id FROM cards WHERE deleted_at IS NULL AND status = 'queued' AND codex_requested = 1
                     ORDER BY created_at, rowid LIMIT 1
                 ) RETURNING id
             """).fetchone()
@@ -119,7 +122,7 @@ def process_queue(stop, wake):
                     UPDATE cards SET status = 'review', codex_requested = 0, read_error = '',
                         raw_text = ?, name = ?, company = ?, department_title = ?, company_address = ?,
                         email = ?, phone = ?
-                    WHERE id = ? AND status = 'processing'
+                    WHERE id = ? AND deleted_at IS NULL AND status = 'processing'
                 """, (raw, *(suggestions.get(key, "") for key in FIELDS[:-1]), job["id"]))
         except Exception as error:
             message = str(error) if isinstance(error, ReadError) else "読み取りに失敗しました。"
@@ -127,7 +130,7 @@ def process_queue(stop, wake):
             with database() as db:
                 db.execute("""
                     UPDATE cards SET status = 'failed', codex_requested = 0, read_error = ?
-                    WHERE id = ? AND status = 'processing'
+                    WHERE id = ? AND deleted_at IS NULL AND status = 'processing'
                 """, (message, job["id"]))
 
 
@@ -204,15 +207,18 @@ def stylesheet():
 
 
 @app.get("/api/cards")
-def list_cards():
+def list_cards(include_deleted: bool = False):
     with database() as db:
-        return [dict(row) for row in db.execute(f"SELECT {SUMMARY} FROM cards ORDER BY created_at DESC, rowid DESC")]
+        return [dict(row) for row in db.execute(f"""
+            SELECT {SUMMARY}, deleted_at FROM cards WHERE deleted_at IS NULL OR ?
+            ORDER BY created_at DESC, rowid DESC
+        """, (include_deleted,))]
 
 
 def get_card(db, card_id):
     row = db.execute(f"""
         SELECT {SUMMARY}, email, phone, notes, raw_text
-        FROM cards WHERE id = ?
+        FROM cards WHERE id = ? AND deleted_at IS NULL
     """, (str(card_id),)).fetchone()
     if not row:
         raise HTTPException(404, "名刺が見つかりません")
@@ -228,7 +234,10 @@ def card_detail(card_id: UUID):
 @app.get("/api/cards/{card_id}/photo")
 def card_photo(card_id: UUID):
     with database() as db:
-        row = db.execute("SELECT jpeg FROM photos WHERE card_id = ?", (str(card_id),)).fetchone()
+        row = db.execute("""
+            SELECT jpeg FROM photos JOIN cards ON cards.id=card_id
+            WHERE card_id = ? AND deleted_at IS NULL
+        """, (str(card_id),)).fetchone()
     if not row:
         raise HTTPException(404, "画像が見つかりません")
     return Response(row["jpeg"], media_type="image/jpeg")
@@ -252,7 +261,10 @@ def normalize_photo(data):
 def upload(card_id: UUID, photo: Annotated[UploadFile, File()]):
     key = str(card_id)
     with database() as db:
-        if db.execute("SELECT 1 FROM cards WHERE id = ?", (key,)).fetchone():
+        existing = db.execute("SELECT deleted_at FROM cards WHERE id = ?", (key,)).fetchone()
+        if existing:
+            if existing["deleted_at"]:
+                raise HTTPException(409, "この名刺はごみ箱にあります。")
             return {"id": key}
     data = photo.file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
@@ -298,7 +310,7 @@ def save(card_id: UUID, edits: Edits):
         result = db.execute("""
             UPDATE cards SET name=?, company=?, department_title=?, company_address=?, email=?, phone=?, notes=?,
                 status='saved', read_error=''
-            WHERE id=? AND codex_requested=0 AND status IN ('queued', 'review', 'failed', 'saved')
+            WHERE id=? AND deleted_at IS NULL AND codex_requested=0 AND status IN ('queued', 'review', 'failed', 'saved')
         """, (*(getattr(edits, key) for key in FIELDS), str(card_id)))
         item = get_card(db, card_id)
         if not result.rowcount:
@@ -306,18 +318,12 @@ def save(card_id: UUID, edits: Edits):
         return item
 
 
-@app.delete("/api/cards/{card_id}", dependencies=write, status_code=204)
-def delete(card_id: UUID):
-    with database() as db:
-        db.execute("DELETE FROM cards WHERE id=?", (str(card_id),))
-
-
 @app.post("/api/cards/{card_id}/reread", dependencies=write, status_code=202)
 def reread(card_id: UUID):
     with database() as db:
         result = db.execute("""
             UPDATE cards SET status = 'queued', codex_requested = 1, read_error = ''
-            WHERE id = ? AND codex_requested = 0 AND status IN ('queued', 'review', 'failed')
+            WHERE id = ? AND deleted_at IS NULL AND codex_requested = 0 AND status IN ('queued', 'review', 'failed')
         """, (str(card_id),))
         if not result.rowcount:
             get_card(db, card_id)
@@ -344,6 +350,8 @@ class LeadIn(BaseModel):
 def submit_lead(body: LeadIn):
     try:
         return LeadStore(DB_PATH).submit(body.company, body.source_url, body.signal, body.lead_type)
+    except KeyError:
+        raise HTTPException(404, "処理が見つかりません") from None
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
 
@@ -424,9 +432,9 @@ def lead_filters(status: str | None = None, segment: str | None = None,
 
 
 @app.get("/api/leads")
-def list_leads(filters: Annotated[dict, Depends(lead_filters)]):
+def list_leads(filters: Annotated[dict, Depends(lead_filters)], include_deleted: bool = False):
     try:
-        return LeadStore(DB_PATH).list_leads(**filters)
+        return LeadStore(DB_PATH).list_leads(**filters, include_deleted=include_deleted)
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
 
@@ -451,8 +459,8 @@ class SuppressionIn(BaseModel):
 
 
 @app.get("/api/suppressions")
-def list_suppressions(include_removed: bool = False):
-    return LeadStore(DB_PATH).list_suppressions(include_removed=include_removed)
+def list_suppressions(include_removed: bool = False, include_deleted: bool = False):
+    return LeadStore(DB_PATH).list_suppressions(include_removed=include_removed or include_deleted)
 
 
 @app.post("/api/suppressions", dependencies=write)
@@ -461,14 +469,6 @@ def add_suppression(body: SuppressionIn):
         return LeadStore(DB_PATH).add_suppression(**body.model_dump())
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
-
-
-@app.delete("/api/suppressions/{suppression_id}", dependencies=write)
-def remove_suppression(suppression_id: str):
-    try:
-        return LeadStore(DB_PATH).remove_suppression(suppression_id)
-    except KeyError:
-        raise HTTPException(404, "抑止リストの項目が見つかりません") from None
 
 
 @app.get("/api/suppressions/check")
@@ -496,6 +496,41 @@ def _contact_log(**identifier):
         raise HTTPException(400, str(error)) from error
     except KeyError:
         raise HTTPException(404, "リードが見つかりません") from None
+
+
+def _record_routes(path, table):
+    if table in ("companies", "runs", "contact_logs", "notes"):
+        @app.get(path)
+        def records(include_deleted: bool = False):
+            return LeadStore(DB_PATH).list_records(table, include_deleted)
+
+    def change(item_id, **options):
+        try:
+            return LeadStore(DB_PATH).change_record(table, item_id, **options)
+        except KeyError:
+            raise HTTPException(404, "項目が見つかりません。") from None
+        except RecordConflict as error:
+            raise HTTPException(409, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+
+    @app.delete(path, dependencies=write)
+    def bulk_remove(ids: list[str], hard: bool = False, confirm: bool = False):
+        return change(ids, hard=hard, confirm=confirm)
+
+    @app.delete(path + "/{item_id}", dependencies=write)
+    def remove(item_id: str, hard: bool = False, confirm: bool = False):
+        result = change(item_id, hard=hard, confirm=confirm)
+        return Response(status_code=204) if table == "cards" else result
+
+    @app.post(path + "/{item_id}/restore", dependencies=write)
+    def restore(item_id: str):
+        return change(item_id, restore=True)
+
+
+_record_routes("/api/leads/runs", "runs")
+for resource in ("cards", "companies", "leads", "runs", "contact-logs", "suppressions", "notes"):
+    _record_routes("/api/" + resource, resource.replace("-", "_"))
 
 
 if __name__ == "__main__":

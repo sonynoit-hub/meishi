@@ -190,7 +190,7 @@ async function changeCard(action) {
     } else {
       await request(url, { method: "DELETE" });
       clearDetail();
-      notice("名刺を削除しました。");
+      undoNotice(url, "名刺");
     }
     await refresh();
   } catch (error) {
@@ -308,11 +308,15 @@ function show(view) {
   if (uploading) return;
   const capture = view === "capture";
   if (!capture) stopCamera();
-  $("dashboard").hidden = capture;
+  const manage = view === "manage";
+  $("manage").hidden = !manage;
+  $("nav-manage").setAttribute("aria-pressed", manage);
+  $("dashboard").hidden = capture || manage;
   $("capture").hidden = !capture;
-  $("nav-list").setAttribute("aria-pressed", !capture);
+  $("nav-list").setAttribute("aria-pressed", !capture && !manage);
   $("nav-capture").setAttribute("aria-pressed", capture);
   if (capture) renderQueue();
+  else if (manage) loadRecords();
   else refresh().catch((error) => notice(error.message, true));
   window.scrollTo(0, 0);
 }
@@ -368,7 +372,7 @@ $("reread").addEventListener("click", () => {
   }
 });
 $("delete").addEventListener("click", () => {
-  if (confirm("この名刺と写真を削除しますか？")) changeCard("delete");
+  if (confirm("この名刺と写真をごみ箱に移しますか？")) changeCard("delete");
 });
 $("start-camera").addEventListener("click", startCamera);
 $("shutter").addEventListener("click", captureFrame);
@@ -389,3 +393,97 @@ refresh().catch((error) => notice(error.message, true));
 setInterval(() => {
   if (!document.hidden && !$("dashboard").hidden) refresh().catch((error) => notice(error.message, true));
 }, 2500);
+
+let trash = false;
+let recordRevision = 0;
+
+function undoNotice(url, label) {
+  notice(label + "をごみ箱に移しました。");
+  const undo = element("button", "元に戻す");
+  undo.onclick = () => changeRecord(url, "restore", label, undo);
+  $("notice").append(undo);
+}
+
+async function changeRecord(url, action, label, button) {
+  button.disabled = true;
+  try {
+    if (action === "restore") {
+      await request(url + "/restore", { method: "POST" });
+      notice(label + "を復元しました。");
+    } else {
+      const hard = action === "hard";
+      await request(url + (hard ? "?hard=true&confirm=true" : ""), { method: "DELETE" });
+      if (hard) notice(label + "を完全に削除しました。");
+      else undoNotice(url, label);
+    }
+    if (!$("manage").hidden) await loadRecords();
+    else await refresh();
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function loadRecords() {
+  const revision = ++recordRevision;
+  const resource = $("resource").value;
+  const label = $("resource").selectedOptions[0].textContent;
+  const path = "/api/" + resource;
+  $("active").setAttribute("aria-pressed", !trash);
+  $("trash").setAttribute("aria-pressed", trash);
+  $("records").replaceChildren();
+  $("manage-summary").textContent = "読み込み中…";
+  try {
+    const query = new URLSearchParams({ include_deleted: trash });
+    if (resource === "leads") query.set("include_suppressed", "true");
+    const records = await request(path + "?" + query);
+    if (revision !== recordRevision) return;
+    const rows = records.filter((row) => Boolean(row.deleted_at || row.removed_at) === trash);
+    $("manage-summary").textContent = rows.length ? rows.length + "件" : "該当する項目はありません。";
+    for (const row of rows) {
+      const url = path + "/" + encodeURIComponent(row.id);
+      const li = document.createElement("li");
+      const info = document.createElement("div");
+      const title = [row.name, row.company, row.value, row.to_address, row.subject,
+        row.note, row.source_url].filter(Boolean).join(" ・ ") || label;
+      info.append(element("strong", title), element("p", [
+        row.deleted_at || row.removed_at || row.contacted_on || row.submitted_at || row.created_at,
+        row.channel, row.id,
+      ].filter(Boolean).join(" ・ "), "muted"));
+      li.append(info);
+      if (trash) {
+        const restore = element("button", "復元");
+        restore.onclick = () => changeRecord(url, "restore", label, restore);
+        li.append(restore);
+      }
+      const remove = element("button", trash ? "完全に削除" : "削除", "danger");
+      remove.onclick = () => {
+        const impact = {
+          companies: "所属するリードとその取得・連絡履歴も対象です。",
+          leads: "取得・連絡履歴も対象です。",
+          cards: "写真も対象です。",
+          suppressions: trash ? "" : "この送信抑止が解除されます。",
+        }[resource] || "";
+        const question = trash ? "完全に削除しますか？元に戻せません。" : "ごみ箱に移しますか？";
+        if (confirm(title.slice(0, 100) + "\n" + impact + question)) {
+          changeRecord(url, trash ? "hard" : "delete", label, remove);
+        }
+      };
+      li.append(remove);
+      $("records").append(li);
+    }
+  } catch (error) {
+    if (revision === recordRevision) $("manage-summary").textContent = error.message;
+  }
+}
+
+$("nav-manage").onclick = () => {
+  if (!updating && canLeave()) {
+    clearDetail();
+    show("manage");
+  }
+};
+$("resource").onchange = loadRecords;
+$("active").onclick = () => { trash = false; loadRecords(); };
+$("trash").onclick = () => { trash = true; loadRecords(); };

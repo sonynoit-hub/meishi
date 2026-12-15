@@ -15,6 +15,7 @@
       <nav aria-label="メイン">
         <button type="button" id="nav-list" class="nav-button" aria-pressed="true">名刺一覧</button>
         <button type="button" id="nav-capture" class="nav-button" aria-pressed="false">名刺を撮影</button>
+        <button type="button" id="nav-manage" class="nav-button" aria-pressed="false">管理・ごみ箱</button>
       </nav>
     </div>
   </header>
@@ -63,6 +64,26 @@
           </div>
         </section>
       </div>
+    </section>
+    <section id="manage" aria-labelledby="manage-title" hidden>
+      <header class="section-head">
+        <h1 id="manage-title">データ管理</h1>
+        <select id="resource" aria-label="データの種類">
+          <option value="cards">名刺</option>
+          <option value="companies">会社</option>
+          <option value="leads">リード</option>
+          <option value="runs">取得履歴</option>
+          <option value="contact-logs">連絡履歴</option>
+          <option value="notes">メモ</option>
+          <option value="suppressions">送信抑止</option>
+        </select>
+      </header>
+      <div class="filters">
+        <button id="active" aria-pressed="true">登録済み</button>
+        <button id="trash" aria-pressed="false">ごみ箱</button>
+      </div>
+      <p id="manage-summary" class="muted" role="status"></p>
+      <ul id="records"></ul>
     </section>
     <section id="capture" class="capture" aria-labelledby="capture-title" hidden>
       <header class="section-head"><h1 id="capture-title">名刺を撮影</h1></header>
