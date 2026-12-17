@@ -163,3 +163,23 @@ summary { font-size: .9rem; cursor: pointer; }
   .table-head, .card-row { grid-template-columns: 1fr 1.1fr 5.15rem; padding-inline: .4rem; }
   .badge { padding-inline: .35rem; }
 }
+
+#manage { max-width: 960px; margin: auto; }
+#resource {
+  font: inherit; color: inherit; padding: .65rem; background: white;
+  border: 1px solid var(--line); border-radius: .6rem;
+}
+#manage-summary { margin-top: 1rem; }
+#records { padding: 0; list-style: none; }
+#records li {
+  display: flex; align-items: center; gap: .6rem; padding: 1rem;
+  background: var(--paper); border-bottom: 1px solid var(--line);
+}
+#records li > div { flex: 1; overflow-wrap: anywhere; }
+#records button { flex-shrink: 0; }
+.notice button { margin-left: .5rem; }
+@media (max-width: 560px) {
+  .mast-inner, #records li { flex-wrap: wrap; }
+  #records li > div { flex-basis: 100%; }
+  .mast nav { flex-wrap: wrap; }
+}

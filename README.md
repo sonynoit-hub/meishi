@@ -159,3 +159,80 @@ For MCP, register `LIST_LEADS_TOOL`, `EXPORT_LEADS_CSV_TOOL`,
 Dispatch to the corresponding lowercase handler with the same
 `args`, `base_url`, and optional `password` as `update_lead_status`.
 The CSV handler returns decoded CSV text.
+
+## Safe deletion and restore
+
+Open **管理・ごみ箱** and choose a record type. **登録済み** shows active
+records, including suppressed leads. After deleting a record, use **元に戻す**
+or open **ごみ箱** and choose **復元**. **完全に削除** is permanent and asks
+for confirmation. Removing a suppression immediately lifts that restriction.
+
+Use the following collection paths with the usual authentication. All writes
+require `X-Meishi: 1`.
+
+| Resource | Collection |
+| --- | --- |
+| Business cards | `/api/cards` |
+| Companies | `/api/companies` |
+| Leads | `/api/leads` |
+| Runs | `/api/runs` (also `/api/leads/runs`) |
+| Contact logs | `/api/contact-logs` |
+| Notes | `/api/notes` |
+| Suppressions | `/api/suppressions` |
+
+| Request | Effect |
+| --- | --- |
+| `GET {collection}` | Lists active records. Add `?include_deleted=true` to include trash. Filter non-null `deleted_at` or suppression `removed_at` for trash only. |
+| `DELETE {collection}/{id}` | Moves one record to trash. Card deletion still returns HTTP 204. |
+| `POST {collection}/{id}/restore` | Restores the record and its deletion group. No body required. |
+| `DELETE {collection}/{id}?hard=true&confirm=true` | Permanently deletes a record and all its children, including children already in trash. |
+| `DELETE {collection}?confirm=true` | Deletes a JSON array of IDs such as `["id1","id2"]` in one transaction. Add `&hard=true` for permanent deletion. |
+
+Hard and bulk requests without confirmation return 400. A missing ID returns
+404. A restore conflict returns 409 and rolls back the entire operation.
+For the full lead trash include both `include_suppressed=true` and
+`include_deleted=true`. The suppression list also accepts `include_removed=true`.
+
+### What happens to related records
+
+- A company deletion includes its leads. A lead deletion includes runs,
+  contact logs and URL aliases. A shared deletion group lets restore bring
+  back just the children deleted in that operation. Restore a deleted parent
+  first. Independently deleted children stay in trash. Suppressions remain
+  independent of lead and company deletion.
+- Deleted IDs are unavailable for updates, retry and status write-back.
+  URL and company matching, CSV export, dedup reviews and latest-history
+  calculations ignore deleted records. A new submission can reuse a deleted
+  URL with a fresh lead ID. Status write-back by name or URL can still match
+  another active lead or create a new one. Restore refuses conflicts with
+  active company names, URLs, aliases or contact keys. Removing a log updates
+  the last contact date and leaves the manually assigned CRM status intact.
+- A card retains its photo in trash. Its detail and photo endpoints return
+  404 until restored. Re-uploading a deleted card ID returns 409. Permanent
+  removal deletes the photo too. Interrupted processing can be retried after
+  restore. Deletion cannot recall an already dispatched OCR request.
+- Notes are fields. Use the IDs from `GET /api/notes` (`cards:{id}`,
+  `contact_logs:{id}` or `suppressions:{id}`). Removing a note clears only
+  the field and keeps one recoverable copy on the owner. A new note blocks
+  restore, and a second deletion cannot overwrite the saved copy. Permanent
+  note deletion discards only that saved copy. Restore the owner first if it
+  is in trash. Ordinary field edits still replace text directly.
+
+Startup adds deletion timestamps, group IDs, archived aliases and note
+fields as needed. Suppressions retain `removed_at` and their existing re-add
+behavior. Unique indexes on company names, lead URLs and contact keys now
+cover active rows. SQLite requires a one-time transactional table copy to
+replace the old inline contact-log uniqueness constraint.
+
+### MCP
+
+Register these constants from `mcp_tools.py` and dispatch to the matching
+handlers with `(args, base_url, password=...)`. Set `resource` to the last
+component of a collection path, such as `contact-logs`.
+
+| Registration | Handler | Other arguments |
+| --- | --- | --- |
+| `LIST_RECORDS_TOOL` | `list_records` | Optional `include_deleted` and, for leads, `include_suppressed` |
+| `DELETE_RECORD_TOOL` | `delete_record` | `id`, optional `hard` and `confirm` |
+| `DELETE_RECORDS_TOOL` | `delete_records` | `ids`, `confirm: true`, optional `hard` |
+| `RESTORE_RECORD_TOOL` | `restore_record` | `id` |
